@@ -33,8 +33,8 @@ not the exact tree of that run, which used an older upstream base; rerun the
 | [`verl/deepseek-v4-flash`](../../../../tree/verl/deepseek-v4-flash) | verl#7688 @ `0c849d86` | Contains the launcher and the Dockerfile; mount as `VERL_ROOT` |
 
 ```bash
-git clone --single-branch -b verl/deepseek-v4-flash https://github.com/Inferact/zero-mismatch-rl.git verl
-git clone --single-branch -b megatron/deepseek-v4-flash https://github.com/Inferact/zero-mismatch-rl.git megatron
+git clone --single-branch -b verl/deepseek-v4-flash https://github.com/vllm-project/zero-mismatch-rl.git verl
+git clone --single-branch -b megatron/deepseek-v4-flash https://github.com/vllm-project/zero-mismatch-rl.git megatron
 VERL_ROOT=$PWD/verl MEGATRON_ROOT=$PWD/megatron \
 MODEL_PATH=<DeepSeek-V4-Flash> TRAIN_FILES=<dapo-math-17k.parquet> VAL_FILES=<aime.parquet> \
   bash verl/examples/grpo_trainer/run_deepseek_v4_true_on_policy_preview_megatron.sh \
@@ -83,7 +83,7 @@ build time.
 | Launcher | `examples/grpo_trainer/run_deepseek_v4_flash_true_on_policy_rocm.sh`; `VLLM_BATCH_INVARIANT` alone selects the arm |
 
 ```bash
-git clone --single-branch -b verl/deepseek-v4-flash-rocm https://github.com/Inferact/zero-mismatch-rl.git verl && cd verl
+git clone --single-branch -b verl/deepseek-v4-flash-rocm https://github.com/vllm-project/zero-mismatch-rl.git verl && cd verl
 DOCKER_BUILDKIT=1 docker build -f docker/rocm/Dockerfile.rocm.deepseek-v4.true-on-policy \
   -t verl-rocm:deepseek-v4-true-on-policy .
 # In containers started with --ulimit nofile=1048576:1048576, on an existing Ray cluster:

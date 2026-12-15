@@ -122,7 +122,7 @@ invariance there.
 Clone only the branch you need; code branches contain full framework trees:
 
 ```bash
-git clone --single-branch -b vllm/deepseek-v4-flash https://github.com/Inferact/zero-mismatch-rl.git
+git clone --single-branch -b vllm/deepseek-v4-flash https://github.com/vllm-project/zero-mismatch-rl.git
 ```
 
 Each branch is a release snapshot pinned to the upstream commit named in its
