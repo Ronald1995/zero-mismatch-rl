@@ -1,21 +1,31 @@
-"""Ascend 950DT GRPO LoRA Trainer for DeepSeek-V4.1-Flash-1017 (Layers 32..39 + Norm + Head).
+"""Ascend 950DT Canonical-Forward / Native-BF16-Backward GRPO LoRA Trainer for DeepSeek-V4.1-Flash-1017.
 
-Runs real native-BF16 Forward + Autograd Backward + FP32 AdamW on Ascend 950DT NPU
-directly against the live immutable Scheme-1 base weights held by `XArchDeepSeekV41Model`
-(layers 32..39 on npu:6..7), starting from the exact layer-31 activation state captured by
-`vllm-ascend` during the `old_logprobs` verification pass.
+Implements strict train-inference bitwise alignment (`new_lp_before_step == rollout_lp`,
+`bit_diffs == 0`, `ratio == 1.0`) directly inside the differentiable GRPO training pass:
 
-Trainable adapters (32 LoRA pairs = 1,004,544 params, r=4, alpha=16, scale=4.0):
-  - layers.{32..39}.wq_a : (5120 -> 1280)
-  - layers.{32..39}.wkv  : (5120 -> 512)
-  - layers.{32..39}.wo_b : (8192 -> 5120)
-  - layers.{32..39}.gate : (5120 -> 384)
+  - Forward pass (`_CanonicalLayerAutograd` + `_CanonicalHeadLogprobAutograd`):
+    Executes the exact same ragged-batched Scheme-1 canonical XArch forward as H20 `vLLM`
+    and Ascend 950DT `vLLM-Ascend` (3-slice Ozaki-I INT8->INT32 GEMM, 0-SFU nonlinear
+    primitives, vectorized `sparse_attn_xarch`, packed `lm_head`, `log_softmax_xarch`)
+    over trainable layers `35..39` using live `self.lora_params`, starting from the exact
+    Layer-34 activation & shared state captured during `vLLM-Ascend` forward.
+  - Backward pass:
+    Uses chunked analytical softmax + `lm_head` backward followed by per-trajectory
+    recomputed native-BF16 autograd backward (`_FrozenFP4Linear` / `_FrozenFP8Linear`,
+    zero extra HBM copies) into FP32 master LoRA parameters, followed by FP32 AdamW.
+
+Trainable adapters (20 LoRA pairs = 616,960 params, r=4, alpha=16, scale=4.0):
+  - layers.{35..39}.wq_a : (5120 -> 1280)
+  - layers.{35..39}.wkv  : (5120 -> 512)
+  - layers.{35..39}.wo_b : (8192 -> 5120)
+  - layers.{35..39}.gate : (5120 -> 384)
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import struct
 import time
 from pathlib import Path
 from typing import Any
@@ -35,6 +45,10 @@ from dsv41_xarch_model import (
     XArchDeepSeekV41Model,
     XArchLayer,
 )
+
+
+def _f32_u32(val: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(val)))[0]
 
 
 def _rmsnorm_diff(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-20) -> torch.Tensor:
@@ -133,8 +147,230 @@ def _dequant_fp8_nograd(qlin) -> torch.Tensor:
         return xo.dequant_fp8_e4m3_ue8m0_to_bf16(qlin.w_u8, qlin.s_u8, qlin.block_size)
 
 
+def _sync_live_lora_to_layer(layer: XArchLayer, lora_8: tuple[torch.Tensor, ...]) -> None:
+    """Sync live FP32 LoRA parameters into layer.lora via CPU BF16 cast (matching safetensors export bit-for-bit)."""
+    for idx_t, name in enumerate(LORA_TARGETS):
+        a_bf16 = lora_8[2 * idx_t].detach().cpu().to(torch.bfloat16).contiguous().to(layer.device)
+        b_bf16 = lora_8[2 * idx_t + 1].detach().cpu().to(torch.bfloat16).contiguous().to(layer.device)
+        if int(torch.count_nonzero(b_bf16).item()) == 0:
+            layer.lora.pop(name, None)
+        else:
+            layer.lora[name] = (a_bf16, b_bf16)
+
+
+class _CanonicalLayerAutograd(torch.autograd.Function):
+    """Exact ragged-batched canonical XArch forward + per-trajectory recomputed native-BF16 backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        h: torch.Tensor,
+        pre_mix: torch.Tensor,
+        wq_a_A: torch.Tensor,
+        wq_a_B: torch.Tensor,
+        wkv_A: torch.Tensor,
+        wkv_B: torch.Tensor,
+        wo_b_A: torch.Tensor,
+        wo_b_B: torch.Tensor,
+        gate_A: torch.Tensor,
+        gate_B: torch.Tensor,
+        trainer: DSV41TopLayersGRPOTrainer,
+        layer: XArchLayer,
+        all_pos: torch.Tensor,
+        spans: list[tuple[int, int, int]],
+        req_shareds_in: list[dict[str, Any]],
+        shared_out_box: list[Any],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        lora_8 = (wq_a_A, wq_a_B, wkv_A, wkv_B, wo_b_A, wo_b_B, gate_A, gate_B)
+        req_shareds_out = [dict(sr) for sr in req_shareds_in]
+        req_l_states = [{} for _ in spans]
+        with torch.no_grad():
+            _sync_live_lora_to_layer(layer, lora_8)
+            h_out, pre_mix_out = layer.forward_batch(
+                h,
+                pre_mix,
+                all_pos,
+                spans,
+                req_l_states,
+                req_shareds_out,
+                engram_emb_bf16=None,
+            )
+        shared_out_box[0] = req_shareds_out
+        ctx.save_for_backward(h, pre_mix, *lora_8)
+        ctx.trainer = trainer
+        ctx.layer = layer
+        ctx.spans = spans
+        ctx.req_shareds_out = req_shareds_out
+        return h_out, pre_mix_out
+
+    @staticmethod
+    def backward(ctx, grad_h_out: torch.Tensor, grad_pre_mix_out: torch.Tensor):
+        saved = ctx.saved_tensors
+        h, pre_mix = saved[0], saved[1]
+        lora_8 = saved[2:]
+        trainer: DSV41TopLayersGRPOTrainer = ctx.trainer
+        layer: XArchLayer = ctx.layer
+        spans: list[tuple[int, int, int]] = ctx.spans
+        req_shareds_out: list[dict[str, Any]] = ctx.req_shareds_out
+
+        needs_h = ctx.needs_input_grad[0]
+        needs_pm = ctx.needs_input_grad[1]
+        grad_h_in = torch.zeros_like(h) if needs_h else None
+        grad_pm_in = torch.zeros_like(pre_mix) if needs_pm else None
+        grad_lora = [torch.zeros_like(p) for p in lora_8]
+
+        # Recompute differentiable BF16 Jacobian one trajectory at a time to keep peak HBM minimal
+        for r, (qs, qe, _sp) in enumerate(spans):
+            h_r = h[:, qs:qe].detach().requires_grad_(needs_h)
+            pm_r = pre_mix[:, qs:qe].detach().requires_grad_(needs_pm)
+            lora_r = [p.detach().requires_grad_(True) for p in lora_8]
+
+            with torch.enable_grad():
+                h_d, pm_d = trainer._forward_layer_diff_with_lora(
+                    layer, h_r, pm_r, req_shareds_out[r], lora_r
+                )
+
+            inputs_to_grad: list[torch.Tensor] = []
+            if needs_h:
+                inputs_to_grad.append(h_r)
+            if needs_pm:
+                inputs_to_grad.append(pm_r)
+            inputs_to_grad.extend(lora_r)
+
+            g_h_slice = (
+                grad_h_out[:, qs:qe].to(h_d.dtype)
+                if grad_h_out is not None
+                else torch.zeros_like(h_d)
+            )
+            g_pm_slice = (
+                grad_pre_mix_out[:, qs:qe].to(pm_d.dtype)
+                if grad_pre_mix_out is not None
+                else torch.zeros_like(pm_d)
+            )
+            grads = torch.autograd.grad(
+                outputs=(h_d, pm_d),
+                inputs=inputs_to_grad,
+                grad_outputs=(g_h_slice, g_pm_slice),
+                allow_unused=True,
+            )
+
+            cursor = 0
+            if needs_h:
+                gh = grads[cursor]
+                cursor += 1
+                if gh is not None:
+                    grad_h_in[:, qs:qe] = gh.to(grad_h_in.dtype)
+            if needs_pm:
+                gpm = grads[cursor]
+                cursor += 1
+                if gpm is not None:
+                    grad_pm_in[:, qs:qe] = gpm.to(grad_pm_in.dtype)
+            for k in range(len(lora_8)):
+                gl = grads[cursor + k]
+                if gl is not None:
+                    grad_lora[k].add_(gl.to(grad_lora[k].dtype))
+
+        return (
+            grad_h_in,
+            grad_pm_in,
+            *grad_lora,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class _CanonicalHeadLogprobAutograd(torch.autograd.Function):
+    """Exact canonical final_norm + lm_head + log_softmax_xarch forward + low-HBM chunked backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        h: torch.Tensor,
+        pre_mix: torch.Tensor,
+        model: XArchDeepSeekV41Model,
+        gen_pos_indices: torch.Tensor,
+        target_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            h_final = XArchLayer._hc_pre(h, pre_mix)
+            h_norm = xo.rmsnorm_xarch(h_final, model.final_norm_weight, model.norm_eps)
+            h_gen = h_norm[0].index_select(0, gen_pos_indices)
+            logits = xo.ozaki_matmul_packed(h_gen, model.head_packed, out_dtype=torch.float32)
+            log_probs = xo.log_softmax_xarch(logits)
+            chosen_lp = log_probs.gather(1, target_ids.unsqueeze(-1)).squeeze(-1)
+        ctx.save_for_backward(h, pre_mix, gen_pos_indices, target_ids)
+        ctx.model = model
+        return chosen_lp
+
+    @staticmethod
+    def backward(ctx, grad_chosen_lp: torch.Tensor):
+        h, pre_mix, gen_pos_indices, target_ids = ctx.saved_tensors
+        model: XArchDeepSeekV41Model = ctx.model
+        needs_h = ctx.needs_input_grad[0]
+        needs_pm = ctx.needs_input_grad[1]
+        if not (needs_h or needs_pm):
+            return None, None, None, None, None
+
+        # Step 1: Analytical chunked backward through log_softmax + lm_head (peak logits < 70 MB)
+        with torch.no_grad():
+            h_final_ng = XArchLayer._hc_pre(h, pre_mix)
+            h_norm_ng = xo.rmsnorm_xarch(h_final_ng, model.final_norm_weight, model.norm_eps)
+            h_gen_ng = h_norm_ng[0].index_select(0, gen_pos_indices)
+            n_gen = int(h_gen_ng.shape[0])
+            grad_h_gen = torch.empty_like(h_gen_ng)
+            chunk = 128
+            for c0 in range(0, n_gen, chunk):
+                c1 = min(n_gen, c0 + chunk)
+                logits_c = F.linear(h_gen_ng[c0:c1], model.head_weight).float()
+                probs_c = torch.softmax(logits_c, dim=-1)
+                g_c = grad_chosen_lp[c0:c1].float()
+                d_logits_c = -g_c.unsqueeze(-1) * probs_c
+                d_logits_c.scatter_add_(1, target_ids[c0:c1].unsqueeze(-1), g_c.unsqueeze(-1))
+                grad_h_gen[c0:c1] = torch.matmul(d_logits_c.to(torch.bfloat16), model.head_weight)
+
+        # Step 2: Autograd backward through final RMSNorm + HC pre-mix at gen_pos_indices
+        h_sel = h[0].index_select(0, gen_pos_indices).detach().requires_grad_(needs_h)
+        pm_sel = pre_mix[0].index_select(0, gen_pos_indices).detach().requires_grad_(needs_pm)
+        with torch.enable_grad():
+            h_final_d = (pm_sel.unsqueeze(-1) * h_sel.float()).sum(dim=1).to(torch.bfloat16)
+            h_norm_d = _rmsnorm_diff(h_final_d, model.final_norm_weight, model.norm_eps)
+
+        inputs = []
+        if needs_h:
+            inputs.append(h_sel)
+        if needs_pm:
+            inputs.append(pm_sel)
+        grads = torch.autograd.grad(
+            outputs=(h_norm_d,),
+            inputs=inputs,
+            grad_outputs=(grad_h_gen,),
+            allow_unused=True,
+        )
+
+        cursor = 0
+        grad_h = None
+        grad_pm = None
+        if needs_h:
+            grad_h = torch.zeros_like(h)
+            gh_sel = grads[cursor]
+            cursor += 1
+            if gh_sel is not None:
+                grad_h[0].index_add_(0, gen_pos_indices, gh_sel.to(grad_h.dtype))
+        if needs_pm:
+            grad_pm = torch.zeros_like(pre_mix)
+            gpm_sel = grads[cursor]
+            if gpm_sel is not None:
+                grad_pm[0].index_add_(0, gen_pos_indices, gpm_sel.to(grad_pm.dtype))
+
+        return grad_h, grad_pm, None, None, None
+
+
 class DSV41TopLayersGRPOTrainer:
-    """Native-BF16 GRPO LoRA Trainer over layers 32..39 + norm + head on Ascend 950DT."""
+    """Canonical-Forward / Native-BF16-Backward GRPO LoRA Trainer over layers 35..39 + norm + head on Ascend 950DT."""
 
     def __init__(
         self,
@@ -143,12 +379,14 @@ class DSV41TopLayersGRPOTrainer:
         clip_eps: float = 0.2,
         grad_clip: float = 0.5,
         seed: int = 42,
+        train_micro_batch: int = 8,
     ) -> None:
         self.model = xarch_model
         self.clip_eps = clip_eps
         self.grad_clip = grad_clip
+        self.train_micro_batch = max(1, int(train_micro_batch))
 
-        # Build FP32 master LoRA parameters on the exact NPU device owning each layer (32..39)
+        # Build FP32 master LoRA parameters on the exact device owning each layer (35..39)
         self.lora_params = nn.ParameterDict()
         g = torch.Generator(device="cpu").manual_seed(seed)
         dims = {
@@ -176,26 +414,34 @@ class DSV41TopLayersGRPOTrainer:
             weight_decay=0.0,
         )
         n_params = sum(p.numel() for p in self.lora_params.parameters())
-        print(f"[950-GRPO-Trainer] Initialized {len(self.lora_params)//2} LoRA pairs ({n_params:,} params) on layers {LORA_LAYERS[0]}..{LORA_LAYERS[-1]}", flush=True)
+        print(
+            f"[950-GRPO-Trainer] Initialized {len(self.lora_params)//2} LoRA pairs ({n_params:,} params) "
+            f"on layers {LORA_LAYERS[0]}..{LORA_LAYERS[-1]} | mode=canonical-forward+native-bf16-backward "
+            f"| train_mb={self.train_micro_batch}",
+            flush=True,
+        )
 
-    def _lora_delta(self, lid: int, name: str, x: torch.Tensor) -> torch.Tensor:
-        a = self.lora_params[f"l{lid}_{name}_A"].to(x.dtype)
-        b = self.lora_params[f"l{lid}_{name}_B"].to(x.dtype)
+    @staticmethod
+    def _lora_delta_from_pair(a_p: torch.Tensor, b_p: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        a = a_p.to(x.dtype)
+        b = b_p.to(x.dtype)
         return F.linear(F.linear(x, a), b).float() * LORA_SCALE
 
-    def _forward_layer_diff(
+    def _forward_layer_diff_with_lora(
         self,
         layer: XArchLayer,
         h: torch.Tensor,
         pre_mix: torch.Tensor,
         shared: dict[str, Any],
+        lora_8: list[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        lid = layer.layer_id
+        """Single-trajectory differentiable native-BF16 layer forward used during backward recomputation."""
         dev = layer.device
         bsz, seqlen = h.shape[0], h.shape[1]
         rd = layer.rope_head_dim
         pos = torch.arange(seqlen, device=dev)
         cos_q, sin_q = layer.rope_cos[pos], layer.rope_sin[pos]
+        wq_a_A, wq_a_B, wkv_A, wkv_B, wo_b_A, wo_b_B, gate_A, gate_B = lora_8
 
         # --- Attention block ---
         residual = h
@@ -203,43 +449,58 @@ class DSV41TopLayersGRPOTrainer:
         x = (pre_mix.unsqueeze(-1) * h.float()).sum(dim=2).to(torch.bfloat16)
         x = _rmsnorm_diff(x, layer.w["attn_norm"], layer.norm_eps)
 
-        qr_lin = (_fp8_linear(x, layer.w["attn.wq_a"]).float() + self._lora_delta(lid, "wq_a", x)).to(torch.bfloat16)
+        qr_lin = (_fp8_linear(x, layer.w["attn.wq_a"]).float() + self._lora_delta_from_pair(wq_a_A, wq_a_B, x)).to(
+            torch.bfloat16
+        )
         qr = _rmsnorm_diff(qr_lin, layer.w["attn.q_norm"], layer.norm_eps)
         q = _fp8_linear(qr, layer.w["attn.wq_b"]).unflatten(-1, (layer.n_heads, layer.head_dim))
         q = torch.cat([q[..., :-rd], _rope_diff(q[..., -rd:], cos_q, sin_q, False)], dim=-1)
 
-        kv_lin = (_fp8_linear(x, layer.w["attn.wkv"]).float() + self._lora_delta(lid, "wkv", x)).to(torch.bfloat16)
+        kv_lin = (_fp8_linear(x, layer.w["attn.wkv"]).float() + self._lora_delta_from_pair(wkv_A, wkv_B, x)).to(
+            torch.bfloat16
+        )
         kv = _rmsnorm_diff(kv_lin, layer.w["attn.kv_norm"], layer.norm_eps)
         kv = torch.cat([kv[..., :-rd], _rope_diff(kv[..., -rd:], cos_q, sin_q, False)], dim=-1)
 
-        # Window + compressed KV (for GSM8K seqlen <= 512, compress_ratio=1 -> all compressed positions visible!)
-        comp_kv = shared["compress_kv"].contiguous().to(dev)  # [1, S, 512]
-        kv_cat = torch.cat([kv, comp_kv], dim=1)  # [1, 2*S, 512]
+        comp_kv = shared["compress_kv"].contiguous().to(dev)
+        kv_cat = torch.cat([kv, comp_kv], dim=1)
+        comp_len = int(comp_kv.shape[1])
 
-        # Differentiable causal sparse attention with attn_sink
-        # q: [1, S, 64, 512], kv_cat: [1, 2S, 512] -> scores: [1, 64, S, 2S]
-        q_h = q.transpose(1, 2).float()          # [1, 64, S, 512]
-        k_t = kv_cat.float().transpose(1, 2)     # [1, 512, 2S]
-        scores = torch.matmul(q_h, k_t.unsqueeze(1)) * layer.softmax_scale  # [1, 64, S, 2S]
+        q_h = q.transpose(1, 2).float()
+        k_t = kv_cat.float().transpose(1, 2)
+        scores = torch.matmul(q_h, k_t.unsqueeze(1)) * layer.softmax_scale
 
-        # Exact visibility mask: window [max(0, t-127)..t] + compressed [0..t] (both causal!)
+        # Exact visibility mask: sliding window + compressed indices (supports both S <= 512 and S > 512)
         ti = torch.arange(seqlen, device=dev).unsqueeze(1)
-        kj = torch.arange(seqlen, device=dev).unsqueeze(0)
-        win_mask = (kj <= ti) & (kj >= (ti - layer.window_size + 1))
-        comp_mask = kj <= ti
-        full_mask = torch.cat([win_mask, comp_mask], dim=1)  # [S, 2S]
+        kj_w = torch.arange(seqlen, device=dev).unsqueeze(0)
+        win_mask = (kj_w <= ti) & (kj_w >= (ti - layer.window_size + 1))
+
+        topk_raw = shared.get("topk_idxs_raw")
+        if topk_raw is not None and comp_len > layer.index_topk:
+            comp_mask = torch.zeros((seqlen, comp_len), dtype=torch.bool, device=dev)
+            idx_r = topk_raw[0].to(dev).to(torch.int64)
+            valid = idx_r >= 0
+            safe_idx = torch.where(valid, idx_r, torch.zeros_like(idx_r))
+            comp_mask.scatter_(1, safe_idx, valid)
+        else:
+            kj_c = torch.arange(comp_len, device=dev).unsqueeze(0)
+            comp_mask = kj_c <= ti
+
+        full_mask = torch.cat([win_mask, comp_mask], dim=1)
         scores = scores.masked_fill(~full_mask[None, None, :, :], -1e9)
 
         sink = layer.w["attn.attn_sink"].view(1, layer.n_heads, 1, 1).expand(bsz, layer.n_heads, seqlen, 1)
         scores_aug = torch.cat([scores, sink], dim=-1)
-        probs = torch.softmax(scores_aug, dim=-1)[..., :-1]  # drop sink weight -> [1, 64, S, 2S]
-        o = torch.matmul(probs, kv_cat.float().unsqueeze(1)).transpose(1, 2).to(torch.bfloat16)  # [1, S, 64, 512]
+        probs = torch.softmax(scores_aug, dim=-1)[..., :-1]
+        o = torch.matmul(probs, kv_cat.float().unsqueeze(1)).transpose(1, 2).to(torch.bfloat16)
         o = torch.cat([o[..., :-rd], _rope_diff(o[..., -rd:], cos_q, sin_q, True)], dim=-1)
 
         wo_a = _dequant_fp8_nograd(layer.w["attn.wo_a"]).view(layer.o_groups, layer.o_lora_rank, -1)
         o_grp = o.reshape(bsz, seqlen, layer.o_groups, -1)
         o_flat = torch.cat([F.linear(o_grp[:, :, g, :], wo_a[g]) for g in range(layer.o_groups)], dim=-1)
-        attn_out = (_fp8_linear(o_flat, layer.w["attn.wo_b"]).float() + self._lora_delta(lid, "wo_b", o_flat)).to(torch.bfloat16)
+        attn_out = (_fp8_linear(o_flat, layer.w["attn.wo_b"]).float() + self._lora_delta_from_pair(wo_b_A, wo_b_B, o_flat)).to(
+            torch.bfloat16
+        )
         h = (
             attn_post.unsqueeze(-1) * attn_out.float().unsqueeze(-2)
             + (attn_comb.unsqueeze(-1) * residual.float().unsqueeze(-2)).sum(dim=2)
@@ -252,14 +513,13 @@ class DSV41TopLayersGRPOTrainer:
         x = _rmsnorm_diff(x, layer.w["ffn_norm"], layer.norm_eps)
         x_flat = x.reshape(-1, layer.dim)
 
-        g_logits = F.linear(x_flat, layer.w["ffn.gate.weight"]).float() + self._lora_delta(lid, "gate", x_flat)
+        g_logits = F.linear(x_flat, layer.w["ffn.gate.weight"]).float() + self._lora_delta_from_pair(gate_A, gate_B, x_flat)
         scores_g = torch.sqrt(F.softplus(g_logits).clamp_min(1e-20))
         with torch.no_grad():
             indices = (scores_g + layer.w["ffn.gate.bias"]).topk(layer.topk, dim=-1).indices
         weights = scores_g.gather(1, indices)
         weights = (weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)) * layer.route_scale
 
-        # Routed experts (zero-extra-HBM _FrozenFP4Linear: differentiable in x_flat AND routing weights!)
         routed_sum = torch.zeros_like(x_flat, dtype=torch.float32)
         idx_np = indices.detach().cpu().numpy()
         groups: dict[int, tuple[list[int], list[int]]] = {}
@@ -279,7 +539,9 @@ class DSV41TopLayersGRPOTrainer:
             slot_idx = torch.tensor(s_list, dtype=torch.int64, device=dev)
             xt = x_flat.index_select(0, tok_idx)
             gate_e = _fp4_linear(xt, layer.exp_w1_u8[eid], layer.exp_w1_s[eid]).float().clamp(max=layer.swiglu_limit)
-            up_e = _fp4_linear(xt, layer.exp_w3_u8[eid], layer.exp_w3_s[eid]).float().clamp(min=-layer.swiglu_limit, max=layer.swiglu_limit)
+            up_e = _fp4_linear(xt, layer.exp_w3_u8[eid], layer.exp_w3_s[eid]).float().clamp(
+                min=-layer.swiglu_limit, max=layer.swiglu_limit
+            )
             act_e = (F.silu(gate_e) * up_e) * weights[tok_idx, slot_idx].unsqueeze(-1)
             e_out = _fp4_linear(act_e.to(torch.bfloat16), layer.exp_w2_u8[eid], layer.exp_w2_s[eid]).float()
             routed_sum = routed_sum.index_add(0, tok_idx, e_out)
@@ -295,54 +557,102 @@ class DSV41TopLayersGRPOTrainer:
         ).to(torch.bfloat16)
         return h, ffn_pre
 
-    def _forward_top8_logprobs(
+    def _forward_microbatch_canonical_logprobs(
         self,
-        cached_state: dict[str, Any],
-        full_ids: list[int],
-        prompt_len: int,
-    ) -> torch.Tensor:
-        """Differentiable forward layers 32..39 + norm + head -> completion token logprobs [gen_len] FP32."""
-        dev32 = self.model.layers[LORA_LAYERS[0]].device
-        # Clone outside inference_mode so tensors captured during vllm-ascend forward are normal autograd tensors
-        h = cached_state["h"].detach().clone().to(dev32)
-        pre_mix = cached_state["pre_mix"].detach().clone().to(dev32)
-        comp_kv_t = cached_state["compress_kv"].detach().clone().to(dev32)
+        mb_trajs: list[dict[str, Any]],
+    ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
+        """Differentiable canonical forward for a micro-batch of trajectories -> packed completion logprobs [N_gen] FP32."""
+        dev_first = self.model.layers[LORA_LAYERS[0]].device
+
+        h_parts: list[torch.Tensor] = []
+        pm_parts: list[torch.Tensor] = []
+        pos_parts: list[torch.Tensor] = []
+        spans: list[tuple[int, int, int]] = []
+        req_shareds: list[dict[str, Any]] = []
+        gen_pos_list: list[int] = []
+        target_id_list: list[int] = []
+        traj_gen_slices: list[tuple[int, int]] = []
+
+        cur = 0
+        g_cur = 0
+        for tr in mb_trajs:
+            cs = tr["cached_state"]
+            h_r = cs["h"].detach().clone().to(dev_first)
+            pm_r = cs["pre_mix"].detach().clone().to(dev_first)
+            seqlen = int(h_r.shape[1])
+            p_len = len(tr["prompt_token_ids"])
+            gen_ids = list(tr["gen_token_ids"])
+            g_len = len(gen_ids)
+            assert seqlen == p_len + g_len, f"Cached seqlen={seqlen} != prompt({p_len})+gen({g_len})"
+
+            h_parts.append(h_r)
+            pm_parts.append(pm_r)
+            pos_parts.append(torch.arange(0, seqlen, dtype=torch.int64, device=dev_first))
+            spans.append((cur, cur + seqlen, 0))
+
+            sr: dict[str, Any] = {}
+            for k in ("compress_kv", "topk_idxs_raw", "index_k", "candidates"):
+                v = cs.get(k)
+                if v is not None:
+                    sr[k] = v.detach().clone().to(dev_first)
+            req_shareds.append(sr)
+
+            for k in range(g_len):
+                gen_pos_list.append(cur + p_len - 1 + k)
+                target_id_list.append(int(gen_ids[k]))
+            traj_gen_slices.append((g_cur, g_cur + g_len))
+            cur += seqlen
+            g_cur += g_len
+
+        h = torch.cat(h_parts, dim=1)
+        pre_mix = torch.cat(pm_parts, dim=1)
+        all_pos = torch.cat(pos_parts, dim=0)
 
         for lid in LORA_LAYERS:
             layer = self.model.layers[lid]
             if h.device != layer.device:
                 h = h.contiguous().to(layer.device)
                 pre_mix = pre_mix.contiguous().to(layer.device)
-                comp_kv_t = comp_kv_t.contiguous().to(layer.device)
-            # Gradient checkpoint per layer keeps peak HBM < 6 GiB even at S=2100!
-            h, pre_mix = torch.utils.checkpoint.checkpoint(
-                lambda _h, _pm, _ckv, _L=layer: self._forward_layer_diff(_L, _h, _pm, {"compress_kv": _ckv}),
+                all_pos = all_pos.to(layer.device)
+            lora_8 = (
+                self.lora_params[f"l{lid}_wq_a_A"],
+                self.lora_params[f"l{lid}_wq_a_B"],
+                self.lora_params[f"l{lid}_wkv_A"],
+                self.lora_params[f"l{lid}_wkv_B"],
+                self.lora_params[f"l{lid}_wo_b_A"],
+                self.lora_params[f"l{lid}_wo_b_B"],
+                self.lora_params[f"l{lid}_gate_A"],
+                self.lora_params[f"l{lid}_gate_B"],
+            )
+            shared_out_box: list[Any] = [None]
+            h, pre_mix = _CanonicalLayerAutograd.apply(
                 h,
                 pre_mix,
-                comp_kv_t,
-                use_reentrant=False,
+                *lora_8,
+                self,
+                layer,
+                all_pos,
+                spans,
+                req_shareds,
+                shared_out_box,
             )
+            req_shareds = shared_out_box[0]
 
         dev_last = self.model.devices[-1]
         if h.device != dev_last:
             h = h.contiguous().to(dev_last)
             pre_mix = pre_mix.contiguous().to(dev_last)
-        h_final = (pre_mix.unsqueeze(-1) * h.float()).sum(dim=2).to(torch.bfloat16)
-        h_norm = _rmsnorm_diff(h_final, self.model.final_norm_weight, self.model.norm_eps)
-        # Only compute logits at completion positions [prompt_len - 1 : len(full_ids) - 1]
-        gen_len = len(full_ids) - prompt_len
-        h_gen = h_norm[0, prompt_len - 1 : prompt_len - 1 + gen_len, :]  # [gen_len, 5120]
-        logits = F.linear(h_gen, self.model.head_weight).float()         # [gen_len, 129280]
-        log_probs = F.log_softmax(logits, dim=-1)
-        targets = torch.tensor(full_ids[prompt_len:], dtype=torch.int64, device=dev_last).unsqueeze(-1)
-        return log_probs.gather(1, targets).squeeze(-1)  # [gen_len] FP32
+        gen_pos_t = torch.tensor(gen_pos_list, dtype=torch.int64, device=dev_last)
+        target_t = torch.tensor(target_id_list, dtype=torch.int64, device=dev_last)
+        chosen_lp = _CanonicalHeadLogprobAutograd.apply(h, pre_mix, self.model, gen_pos_t, target_t)
+        return chosen_lp, traj_gen_slices
 
     def train_grpo_step(
         self,
         trajectories: list[dict[str, Any]],
         out_lora_path: str | Path,
     ) -> dict[str, Any]:
-        """Run 1 GRPO optimization step over trajectories, save BF16 LoRA safetensors, return metrics."""
+        """Run 1 strictly-aligned GRPO optimization step over trajectories, save BF16 LoRA safetensors, return metrics."""
         t0 = time.time()
         train_dev = self.model.layers[LORA_LAYERS[0]].device
         prev_dev = self.model.devices[0]
@@ -362,31 +672,88 @@ class DSV41TopLayersGRPOTrainer:
     ) -> dict[str, Any]:
         self.optimizer.zero_grad(set_to_none=True)
 
-        total_tokens = sum(max(1, len(tr["gen_token_ids"])) for tr in trajectories)
+        active_list = [tr for tr in trajectories if len(tr["gen_token_ids"]) > 0]
+        total_tokens = sum(len(tr["gen_token_ids"]) for tr in active_list)
         total_loss_val = 0.0
-        active_trajs = 0
 
-        for tr in trajectories:
-            adv = float(tr["advantage"])
-            gen_ids = tr["gen_token_ids"]
-            if len(gen_ids) == 0:
-                continue
-            full_ids = list(tr["prompt_token_ids"]) + list(gen_ids)
-            prompt_len = len(tr["prompt_token_ids"])
-            new_lp = self._forward_top8_logprobs(tr["cached_state"], full_ids, prompt_len)
-            old_lp = torch.tensor(tr["old_logprobs"], dtype=torch.float32, device=new_lp.device)
+        # Pre-update train-forward vs H20 rollout & 950DT verifier parity audit accumulators
+        train_vs_rollout_bit_diffs = 0
+        train_vs_verify_bit_diffs = 0
+        train_vs_rollout_max_abs = 0.0
+        train_vs_rollout_prob_max = 0.0
+        train_vs_rollout_kl_sum = 0.0
+        train_pre_update_ratio_max_err = 0.0
+        train_pre_update_clipped_tokens = 0
+        audited_tokens = 0
 
-            # Standard GRPO PPO clipped surrogate objective
-            log_ratio = (new_lp - old_lp).clamp(-10.0, 10.0)
+        mb = self.train_micro_batch
+        for mb0 in range(0, len(active_list), mb):
+            mb_trajs = active_list[mb0 : mb0 + mb]
+            new_lp_all, traj_slices = self._forward_microbatch_canonical_logprobs(mb_trajs)
+
+            # Build packed rollout_lp (H20 vLLM) and advantages matching new_lp_all
+            rollout_lp_list: list[float] = []
+            adv_list: list[float] = []
+            for tr, (gs, ge) in zip(mb_trajs, traj_slices):
+                g_len = ge - gs
+                r_lps = [float(v) for v in tr["rollout_logprobs"]]
+                assert len(r_lps) == g_len, f"rollout_logprobs len {len(r_lps)} != gen_len {g_len}"
+                rollout_lp_list.extend(r_lps)
+                adv_list.extend([float(tr["advantage"])] * g_len)
+
+                # Bitwise & numerical audit of trainer's actual differentiable forward `new_lp`
+                new_slice_cpu = new_lp_all[gs:ge].detach().cpu().tolist()
+                new_u32 = [_f32_u32(v) for v in new_slice_cpu]
+                r_u32 = [int(v) for v in tr["rollout_logprobs_u32"]]
+                train_vs_rollout_bit_diffs += sum(a != b for a, b in zip(new_u32, r_u32))
+
+                if "old_logprobs" in tr:
+                    v_u32 = [_f32_u32(v) for v in tr["old_logprobs"]]
+                    train_vs_verify_bit_diffs += sum(a != b for a, b in zip(new_u32, v_u32))
+
+                for a, b in zip(new_slice_cpu, r_lps):
+                    diff = a - b
+                    ad = abs(diff)
+                    if ad > train_vs_rollout_max_abs:
+                        train_vs_rollout_max_abs = ad
+                    pd = abs(math.exp(a) - math.exp(b))
+                    if pd > train_vs_rollout_prob_max:
+                        train_vs_rollout_prob_max = pd
+                    # Nonnegative Schulman KL estimator: exp(delta) - delta - 1
+                    train_vs_rollout_kl_sum += math.exp(diff) - diff - 1.0
+                    ratio_v = math.exp(max(-10.0, min(10.0, diff)))
+                    r_err = abs(ratio_v - 1.0)
+                    if r_err > train_pre_update_ratio_max_err:
+                        train_pre_update_ratio_max_err = r_err
+                    if r_err > self.clip_eps:
+                        train_pre_update_clipped_tokens += 1
+                audited_tokens += g_len
+
+            rollout_lp_t = torch.tensor(rollout_lp_list, dtype=torch.float32, device=new_lp_all.device)
+            adv_t = torch.tensor(adv_list, dtype=torch.float32, device=new_lp_all.device)
+
+            # Standard GRPO PPO clipped surrogate objective directly against H20 rollout_lp
+            log_ratio = (new_lp_all - rollout_lp_t).clamp(-10.0, 10.0)
             ratio = torch.exp(log_ratio)
-            surr1 = ratio * adv
-            surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv
-            loss_i = -torch.minimum(surr1, surr2).sum() / float(total_tokens)
-            loss_i.backward()
-            total_loss_val += float(loss_i.detach().cpu().item())
-            active_trajs += 1
+            surr1 = ratio * adv_t
+            surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_t
+            loss_mb = -torch.minimum(surr1, surr2).sum() / float(max(1, total_tokens))
+            loss_mb.backward()
+            total_loss_val += float(loss_mb.detach().cpu().item())
+            del new_lp_all, rollout_lp_t, adv_t, log_ratio, ratio, surr1, surr2, loss_mb
+            if self.model.devices[-1].type == "npu":
+                torch.npu.empty_cache()
 
-        # Multi-NPU safe global grad norm clipping (layers 32..34 on npu:6, layers 35..39 on npu:7)
+        # Hard parity gate on the trainer's actual differentiable forward!
+        assert train_vs_rollout_bit_diffs == 0, (
+            f"Trainer canonical forward diverged from H20 rollout! bit_diffs={train_vs_rollout_bit_diffs}, "
+            f"max_abs={train_vs_rollout_max_abs}"
+        )
+        assert train_vs_verify_bit_diffs == 0, (
+            f"Trainer canonical forward diverged from 950DT vllm-ascend verifier! bit_diffs={train_vs_verify_bit_diffs}"
+        )
+
+        # Global grad norm clipping across all LoRA parameters
         sq_sum = 0.0
         for p in self.lora_params.parameters():
             if p.grad is not None:
@@ -416,18 +783,22 @@ class DSV41TopLayersGRPOTrainer:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         save_file(sd, str(out_path))
 
-        # Check L2 norm of B matrices to prove genuine non-zero update
         b_l2 = math.sqrt(
             sum(float(sd[k].float().square().sum().item()) for k in sd if k.endswith(".lora_B"))
         )
         return {
-            "train_s": round(time.time() - t0, 2),
-            "active_trajs": active_trajs,
-            "total_tokens": total_tokens,
             "grpo_loss": round(total_loss_val, 6),
             "grad_norm": round(grad_norm, 6),
             "lora_B_l2_norm": round(b_l2, 6),
             "lora_sha256": h_sha.hexdigest(),
-            "lora_path": str(out_path),
-            "lora_bytes": out_path.stat().st_size,
+            "active_trajs": len(active_list),
+            "total_tokens": total_tokens,
+            "train_vs_rollout_bit_diffs": train_vs_rollout_bit_diffs,
+            "train_vs_verify_bit_diffs": train_vs_verify_bit_diffs,
+            "train_vs_rollout_logp_max_abs_diff": train_vs_rollout_max_abs,
+            "train_vs_rollout_rollout_probs_diff_max": train_vs_rollout_prob_max,
+            "train_vs_rollout_ppo_kl": train_vs_rollout_kl_sum / float(max(1, audited_tokens)),
+            "train_pre_update_ratio_max_abs_err": train_pre_update_ratio_max_err,
+            "train_pre_update_clip_frac": train_pre_update_clipped_tokens / float(max(1, audited_tokens)),
+            "train_s": round(time.time() - t0, 2),
         }

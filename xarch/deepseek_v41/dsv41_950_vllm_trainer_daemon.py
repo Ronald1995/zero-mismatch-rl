@@ -218,7 +218,8 @@ def main() -> None:
                 t_bits = sum(a != b for a, b in zip(old_u32, h20_u32))
                 t_max = max((abs(a - b) for a, b in zip(old_lps, h20_lps)), default=0.0)
                 t_pdiff = max((abs(math.exp(a) - math.exp(b)) for a, b in zip(old_lps, h20_lps)), default=0.0)
-                t_kl = sum(a - b for a, b in zip(old_lps, h20_lps))
+                # Nonnegative Schulman KL estimator: mean(exp(delta) - delta - 1)
+                t_kl = sum(math.exp(a - b) - (a - b) - 1.0 for a, b in zip(old_lps, h20_lps))
 
                 total_tokens += g_len
                 total_bit_diffs += t_bits
@@ -269,7 +270,12 @@ def main() -> None:
 
             w_sha_after = vllm_model.reload_lora(str(lora_out))
             print(
-                f"[950 Step {step} Phase-2 TRAIN] loss={train_metrics['grpo_loss']:.6f} "
+                f"[950 Step {step} Phase-2 TRAIN (Canonical-Fwd)] "
+                f"train_vs_rollout_bit_diffs={train_metrics['train_vs_rollout_bit_diffs']} "
+                f"train_vs_verify_bit_diffs={train_metrics['train_vs_verify_bit_diffs']} "
+                f"ratio_max_err={train_metrics['train_pre_update_ratio_max_abs_err']:.3e} "
+                f"clip_frac={train_metrics['train_pre_update_clip_frac']:.3e} | "
+                f"loss={train_metrics['grpo_loss']:.6f} "
                 f"grad_norm={train_metrics['grad_norm']:.6f} lora_B_l2={train_metrics['lora_B_l2_norm']:.6f} "
                 f"w_sha: {w_sha_before[:16]} -> {w_sha_after[:16]} ({train_metrics['train_s']:.1f}s)",
                 flush=True,

@@ -7,14 +7,14 @@
     "node": "vllm-sgp-h20-03",
     "hardware": "4x NVIDIA H20-3e (141 GiB HBM3e/GPU)",
     "engine": "vllm 0.31.0",
-    "load_s": 74.04
+    "load_s": 72.49
   },
   "training_cluster": {
     "node": "177.2.21.1",
     "hardware": "8x Huawei Ascend 950DT_9582 (96 GiB HBM/NPU)",
     "verify_engine": "vllm 0.30.0 + vllm-ascend (V2 ModelRunner)",
-    "trainer": "Ascend 950DT native-BF16 GRPO LoRA (layers 35..39, r=4, alpha=16, 20 pairs = 616,960 params, FP32 AdamW)",
-    "load_s": 285.67
+    "trainer": "Ascend 950DT Canonical-Forward / Native-BF16-Backward GRPO LoRA (layers 35..39, r=4, alpha=16, 20 pairs = 616,960 params, FP32 AdamW)",
+    "load_s": 211.75
   },
   "base_weights_sha256": "8a5fbdd58c580455dd57d611b5f7e58ebd8d59896566893d0d2cdc627c634752",
   "gate1_20_ops_parity": "20/20 SHA-256 bit-identical H20 == Ascend 950DT",
@@ -106,32 +106,32 @@
       "sha256": "0a33d1add388a5fe3438d5afafd9199db0971beabfc12b12d074766ebbc5f7a0"
     },
     "grpo_2steps_b32_2k_run/summary_2steps_b32_2k.json": {
-      "bytes": 22069,
-      "sha256": "b9eed0d0cbcf9f4cf9cca624754b6f8345aaa0678e65bf3a65eb7166ee7dac53"
+      "bytes": 22453,
+      "sha256": "eacf297664a25190b30656d02fcfa78931afca96ea6596019e1ff252c893b512"
     },
     "grpo_2steps_b32_2k_run/rollout_step_000.json": {
       "bytes": 274316,
-      "sha256": "74b817572fa19094872d96bb1dc1896070db6e4086f7c943c8e19153cb1296ff"
+      "sha256": "7f9bee5d2a39ad17a402db1466ee9cb87f560b54b8ba18222aca62138471679b"
     },
     "grpo_2steps_b32_2k_run/rollout_step_001.json": {
-      "bytes": 404688,
-      "sha256": "b06b7f950460ce3a9ac06ea16ad7a3fafe7d5abe64bb9532d16ab1e1c3aa7903"
+      "bytes": 398275,
+      "sha256": "9178ca57027c3e52b160416f7a179e750ef369d1ffaa31102a2c32e2f886c2ae"
     },
     "grpo_2steps_b32_2k_run/step_000_result.json": {
-      "bytes": 8317,
-      "sha256": "ad6febeab3694aafac4f6549c45f7d64206fc42376fab1daf17b998b646abed9"
+      "bytes": 8483,
+      "sha256": "e23b9d1e14708130a9b681835d05fcbea12634ec62557eb3173dade4d571893e"
     },
     "grpo_2steps_b32_2k_run/step_001_result.json": {
-      "bytes": 8328,
-      "sha256": "1fb466a3ed7c522b3f0a6e55af04c48e051b5d14c9390e30e87c93c45f37192a"
+      "bytes": 8496,
+      "sha256": "cfef6347305e0fc20f7e7711db81db61115d812c33c08a1a7ea1731037f35763"
     },
     "grpo_2steps_b32_2k_run/lora_step_000.safetensors": {
       "bytes": 1237472,
-      "sha256": "ea8b0b7f81b3f84b27d11a9aad3bd632d6426d3ab109edd42fce5d2c424e567f"
+      "sha256": "7454ee5f683c41cb99848b5b411344664b3954a75655bd80f1fe443e4fae0f4d"
     },
     "grpo_2steps_b32_2k_run/lora_step_001.safetensors": {
       "bytes": 1237472,
-      "sha256": "53525ecd5f2c105c941bf8f3aa80eec1f1f257639d46210b63f7a575168c8b26"
+      "sha256": "b22e77ab9c6385fcf431a2f213c0c3e595428926ef46ecfaa630e303c46f534a"
     }
   },
   "gate4_2step_grpo_b32_max2k": {
@@ -140,10 +140,12 @@
     "group_size": 4,
     "max_new_tokens": 2048,
     "max_model_len": 4096,
-    "total_verified_tokens": 8514,
+    "ppo_kl_estimator": "schulman_nonnegative (mean(exp(delta) - delta - 1))",
+    "trainer_forward_mode": "canonical_xarch_forward + native_bf16_backward",
+    "total_verified_tokens": 8415,
     "step_0": {
       "weights_sha256_before": "943da167665e189b7e4264bd83b67f6f8bf503ec30b6222f7addb4a77d7d5690",
-      "weights_sha256_after": "6484967b300b15b03d4f0a370babc975879c4c7814437e979c95489aa9c9af0a",
+      "weights_sha256_after": "b237210a0d033c4a0502792f7a35faffc9721c2bd4e4cc0c8cc89f8b06a92546",
       "batch_size": 32,
       "tokens": 3325,
       "min_mean_max_len": [
@@ -155,39 +157,54 @@
       "logp_max_abs_diff": 0.0,
       "rollout_probs_diff_max": 0.0,
       "ppo_kl": 0.0,
+      "train_vs_rollout_bit_diffs": 0,
+      "train_vs_verify_bit_diffs": 0,
+      "train_vs_rollout_logp_max_abs_diff": 0.0,
+      "train_vs_rollout_rollout_probs_diff_max": 0.0,
+      "train_vs_rollout_ppo_kl": 0.0,
+      "train_pre_update_ratio_max_abs_err": 0.0,
+      "train_pre_update_clip_frac": 0.0,
       "mean_exact_acc": 0.875,
       "mean_reward": 0.9563,
-      "grad_norm": 0.008679,
-      "lora_B_l2_norm": 0.056456,
-      "lora_sha256": "04659d3989dcf8264178c5dd3c92464027bff3195f29ee3b14081f6ac4bd9921",
-      "gen_s_h20": 1107.99,
-      "verify_s_950": 1519.18,
-      "train_s_950": 174.49
+      "grad_norm": 0.008615,
+      "lora_B_l2_norm": 0.056461,
+      "lora_sha256": "9d13d119f7313b322066332425d491cb68e65bccc54b1103d904b3f6e2f72df6",
+      "gen_s_h20": 1111.66,
+      "verify_s_950": 1704.68,
+      "train_s_950": 253.41
     },
     "step_1": {
-      "weights_sha256_before": "6484967b300b15b03d4f0a370babc975879c4c7814437e979c95489aa9c9af0a",
-      "weights_sha256_after": "528d2c1be0b883eecca7c6a2b25def47b42161ed1c9c5883201a39113a7a30c7",
+      "weights_sha256_before": "b237210a0d033c4a0502792f7a35faffc9721c2bd4e4cc0c8cc89f8b06a92546",
+      "weights_sha256_after": "b0d60555393d81423649853b44ffd832aa1c5ab0912f5ec27272da603a335f23",
       "batch_size": 32,
-      "tokens": 5189,
+      "tokens": 5090,
       "min_mean_max_len": [
         77,
-        162.2,
-        275
+        159.1,
+        261
       ],
       "bit_diffs": 0,
       "logp_max_abs_diff": 0.0,
       "rollout_probs_diff_max": 0.0,
       "ppo_kl": 0.0,
+      "train_vs_rollout_bit_diffs": 0,
+      "train_vs_verify_bit_diffs": 0,
+      "train_vs_rollout_logp_max_abs_diff": 0.0,
+      "train_vs_rollout_rollout_probs_diff_max": 0.0,
+      "train_vs_rollout_ppo_kl": 0.0,
+      "train_pre_update_ratio_max_abs_err": 0.0,
+      "train_pre_update_clip_frac": 0.0,
       "mean_exact_acc": 0.9062,
-      "mean_reward": 0.9656,
-      "grad_norm": 0.00689,
-      "lora_B_l2_norm": 0.088229,
-      "lora_sha256": "81901da1663efb43cbea06d314e2917e75c6392c91038f31d5ae93366f685b86",
-      "gen_s_h20": 1775.06,
-      "verify_s_950": 2227.55,
-      "train_s_950": 210.33
+      "mean_reward": 0.9719,
+      "grad_norm": 0.007781,
+      "lora_B_l2_norm": 0.087811,
+      "lora_sha256": "33564cfd93c3dd5e0273c6b0ccb46d132a2ac73419567bdcc956764a43d95968",
+      "gen_s_h20": 1735.48,
+      "verify_s_950": 2316.97,
+      "train_s_950": 363.95
     },
     "all_steps_zero_bit_diff": true,
+    "all_steps_train_forward_zero_bit_diff": true,
     "step0_to_step1_weights_updated": true
   }
 }

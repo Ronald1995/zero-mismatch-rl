@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -78,20 +79,31 @@ def wait_remote_file(
 
 
 def main() -> None:
-    push_code()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--h20-node", default="vllm-sgp-h20-03")
+    ap.add_argument("--h20-time", default="01:35:00")
+    ap.add_argument("--reuse-950", action="store_true")
+    cli = ap.parse_args()
+
+    if not cli.reuse_950:
+        push_code()
+    else:
+        for rel_src, rel_dst in CODE_FILES:
+            r.push_file("h20", BASE / rel_src, f"{H20_CODE}/{rel_dst}")
 
     r.ssh_exec("h20", f"rm -rf '{H20_WORK}' && mkdir -p '{H20_WORK}'")
-    r.ssh_exec("n0", f"rm -rf '{N950_WORK}' && mkdir -p '{N950_WORK}'")
-    r.docker_exec_950("n0", "pkill -f dsv41_950_vllm_trainer_daemon.py || true", retries=2, timeout=20)
+    if not cli.reuse_950:
+        r.ssh_exec("n0", f"rm -rf '{N950_WORK}' && mkdir -p '{N950_WORK}'")
+        r.docker_exec_950("n0", "pkill -f dsv41_950_vllm_trainer_daemon.py || true", retries=2, timeout=20)
 
-    # 1. Submit persistent H20 real-vLLM daemon on 4x H20e (2.5h walltime)
+    # 1. Submit persistent H20 real-vLLM daemon on 4x H20e
     sbatch = f"""#!/bin/bash
 #SBATCH --job-name=dsv41_b32_2k
-#SBATCH --nodelist=vllm-sgp-h20-03
+#SBATCH --nodelist={cli.h20_node}
 #SBATCH --gres=gpu:4
 #SBATCH --cpus-per-task=24
 #SBATCH --mem=160G
-#SBATCH --time=03:00:00
+#SBATCH --time={cli.h20_time}
 #SBATCH --output={H20_WORK}/h20_daemon.log
 set -e
 export PATH="$HOME/vllm-shared/prebuilt-venv/bin:/usr/local/cuda/bin:$PATH"
@@ -110,10 +122,11 @@ python3 -u dsv41_h20_vllm_daemon.py \\
     sb_local.write_text(sbatch, encoding="utf-8", newline="\n")
     r.push_file("h20", sb_local, f"{H20_WORK}/h20_daemon.sbatch")
     h20_jid = r.ssh_exec("h20", f"sbatch --parsable {H20_WORK}/h20_daemon.sbatch").strip()
-    print(f"[Orchestrator] Submitted H20 real-vLLM daemon job {h20_jid} (vllm-sgp-h20-03, 4x H20e)", flush=True)
+    print(f"[Orchestrator] Submitted H20 real-vLLM daemon job {h20_jid} ({cli.h20_node}, 4x H20e)", flush=True)
 
-    # 2. Launch persistent Ascend 950 real-vllm-ascend + Trainer daemon on 177.2.21.1 (8x 950DT)
-    launch_950 = f"""set -e
+    # 2. Launch (or reuse) persistent Ascend 950 real-vllm-ascend + Trainer daemon on 177.2.21.1 (8x 950DT)
+    if not cli.reuse_950:
+        launch_950 = f"""set -e
 cd {N950_CODE}
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export PYTHONPATH="/vllm:/vllm-ascend:{N950_CODE}:{N950_CODE}/ref_inference:$PYTHONPATH"
@@ -128,8 +141,10 @@ nohup python3 -u dsv41_950_vllm_trainer_daemon.py \\
 sleep 1
 pgrep -f dsv41_950_vllm_trainer_daemon.py
 """
-    n950_pid = r.docker_exec_950("n0", launch_950, retries=2, timeout=30).strip()
-    print(f"[Orchestrator] Launched 950 real-vllm-ascend+trainer daemon PID={n950_pid} (177.2.21.1, 8x 950DT)", flush=True)
+        n950_pid = r.docker_exec_950("n0", launch_950, retries=2, timeout=30).strip()
+        print(f"[Orchestrator] Launched 950 real-vllm-ascend+trainer daemon PID={n950_pid} (177.2.21.1, 8x 950DT)", flush=True)
+    else:
+        print("[Orchestrator] Reusing already-ready Ascend 950DT daemon!", flush=True)
 
     step_results: list[dict] = []
     try:
@@ -137,13 +152,7 @@ pgrep -f dsv41_950_vllm_trainer_daemon.py
         r.pull_file("h20", f"{H20_WORK}/h20_ready.json", RUN_DIR / "h20_ready.json")
         h20_ready = json.loads((RUN_DIR / "h20_ready.json").read_text())
         print(f"[Orchestrator] H20 READY: {h20_ready}", flush=True)
-
-        wait_remote_file("n0", f"{N950_WORK}/n950_ready.json", "950 vllm-ascend ready", timeout_s=900)
-        r.pull_file("n0", f"{N950_WORK}/n950_ready.json", RUN_DIR / "n950_ready.json")
-        n950_ready = json.loads((RUN_DIR / "n950_ready.json").read_text())
-        print(f"[Orchestrator] 950 READY: {n950_ready}", flush=True)
-
-        assert h20_ready["base_weights_sha256"] == n950_ready["base_weights_sha256"]
+        n950_ready: dict | None = None
 
         # --- Execute RL Step 0 and RL Step 1: batch_size=32 (8 prompts x 4), max_new_tokens=2048 ---
         step_configs = [
@@ -178,10 +187,20 @@ pgrep -f dsv41_950_vllm_trainer_daemon.py
             cmd_local.write_text(json.dumps(cmd_h20, indent=2), encoding="utf-8")
             r.push_file("h20", cmd_local, f"{H20_WORK}/cmd_step_{step:03d}.json")
 
+            if n950_ready is None:
+                wait_remote_file("n0", f"{N950_WORK}/n950_ready.json", "950 vllm-ascend ready", timeout_s=900)
+                r.pull_file("n0", f"{N950_WORK}/n950_ready.json", RUN_DIR / "n950_ready.json")
+                n950_ready = json.loads((RUN_DIR / "n950_ready.json").read_text())
+                print(f"[Orchestrator] 950 READY: {n950_ready}", flush=True)
+                assert h20_ready["base_weights_sha256"] == n950_ready["base_weights_sha256"]
+
             wait_remote_file("h20", f"{H20_WORK}/rollout_step_{step:03d}.json", f"H20 Step {step} rollout (B=32, 2K)", timeout_s=5400, h20_jid=h20_jid)
             rollout_local = RUN_DIR / f"rollout_step_{step:03d}.json"
             r.pull_file("h20", f"{H20_WORK}/rollout_step_{step:03d}.json", rollout_local)
             ro_meta = json.loads(rollout_local.read_text())
+            if step == 1:
+                print(f"[Orchestrator] Step 1 H20 rollout complete; releasing H20 job {h20_jid} early.", flush=True)
+                r.ssh_exec("h20", f"touch {H20_WORK}/stop.flag || true; sleep 1; scancel {h20_jid} || true", retries=3, timeout=30)
             rollout_sha = r.push_file("n0", rollout_local, f"{N950_WORK}/rollout_step_{step:03d}.json")
             print(
                 f"[Relay Step {step}] H20 -> PC -> 950 B={ro_meta['batch_size']} total_gen_tokens={ro_meta['total_gen_tokens']} "
@@ -195,7 +214,7 @@ pgrep -f dsv41_950_vllm_trainer_daemon.py
             vcmd_local.write_text(json.dumps(vcmd, indent=2), encoding="utf-8")
             r.push_file("n0", vcmd_local, f"{N950_WORK}/verify_cmd_step_{step:03d}.json")
 
-            wait_remote_file("n0", f"{N950_WORK}/step_{step:03d}_result.json", f"950 Step {step} verify+train (B=32, 2K)", timeout_s=5400)
+            wait_remote_file("n0", f"{N950_WORK}/step_{step:03d}_result.json", f"950 Step {step} verify+train (B=32, 2K)", timeout_s=7200)
             res_local = RUN_DIR / f"step_{step:03d}_result.json"
             r.pull_file("n0", f"{N950_WORK}/step_{step:03d}_result.json", res_local)
             res = json.loads(res_local.read_text())
@@ -207,7 +226,9 @@ pgrep -f dsv41_950_vllm_trainer_daemon.py
             print(
                 f"[STEP {step} VERIFIED] B={res['batch_size']} tokens={res['total_tokens']} "
                 f"len(min/mean/max)={res['min_gen_len']}/{res['mean_gen_len']}/{res['max_gen_len']} "
-                f"bit_diffs={res['bit_diffs']} logp_max_abs_diff={res['logp_max_abs_diff']} "
+                f"verify_bit_diffs={res['bit_diffs']} train_vs_rollout_bit_diffs={res['train']['train_vs_rollout_bit_diffs']} "
+                f"train_ratio_max_err={res['train']['train_pre_update_ratio_max_abs_err']} "
+                f"logp_max_abs_diff={res['logp_max_abs_diff']} "
                 f"rollout_probs_diff_max={res['rollout_probs_diff_max']} ppo_kl={res['ppo_kl']} | "
                 f"exact_acc={res['mean_exact_acc']} reward={res['mean_reward']} | "
                 f"grad_norm={res['train']['grad_norm']} lora_B_l2={res['train']['lora_B_l2_norm']} "
@@ -216,10 +237,17 @@ pgrep -f dsv41_950_vllm_trainer_daemon.py
             )
 
             assert res["batch_size"] == 32
-            assert res["bit_diffs"] == 0, f"Step {step} bit_diffs={res['bit_diffs']} != 0"
+            assert res["bit_diffs"] == 0, f"Step {step} verify bit_diffs={res['bit_diffs']} != 0"
             assert res["logp_max_abs_diff"] == 0.0
             assert res["rollout_probs_diff_max"] == 0.0
             assert res["ppo_kl"] == 0.0
+            assert res["train"]["train_vs_rollout_bit_diffs"] == 0, (
+                f"Step {step} train_vs_rollout_bit_diffs={res['train']['train_vs_rollout_bit_diffs']} != 0"
+            )
+            assert res["train"]["train_vs_verify_bit_diffs"] == 0
+            assert res["train"]["train_vs_rollout_logp_max_abs_diff"] == 0.0
+            assert res["train"]["train_pre_update_ratio_max_abs_err"] == 0.0
+            assert res["train"]["train_pre_update_clip_frac"] == 0.0
             assert res["weights_changed"] is True
             assert res["train"]["grad_norm"] > 0.0
             assert res["train"]["lora_B_l2_norm"] > 0.0
@@ -241,7 +269,14 @@ pgrep -f dsv41_950_vllm_trainer_daemon.py
             "h20_ready": h20_ready,
             "n950_ready": n950_ready,
             "steps": step_results,
-            "all_steps_zero_bit_diff": all(s["bit_diffs"] == 0 and s["logp_max_abs_diff"] == 0.0 for s in step_results),
+            "all_steps_zero_bit_diff": all(
+                s["bit_diffs"] == 0
+                and s["logp_max_abs_diff"] == 0.0
+                and s["train"]["train_vs_rollout_bit_diffs"] == 0
+                and s["train"]["train_vs_verify_bit_diffs"] == 0
+                and s["train"]["train_pre_update_ratio_max_abs_err"] == 0.0
+                for s in step_results
+            ),
             "step0_to_step1_weights_updated": (
                 len(step_results) >= 2
                 and step_results[1]["weights_sha256_before"] == step_results[0]["weights_sha256_after"]
