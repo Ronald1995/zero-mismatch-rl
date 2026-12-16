@@ -1,17 +1,16 @@
 # DeepSeek-V4.1-Flash-1017: Cross-Vendor Bitwise-Identical RL (NVIDIA H20-3e <-> Huawei Ascend 950DT)
 
 - **Rollout**: `4x NVIDIA H20-3e` (`141 GiB HBM3e/GPU`), `vLLM 0.31.0`
-- **Verification & Training**: `8x Huawei Ascend 950DT` (`950DT_9582`, `96 GiB HBM/NPU`), `vLLM 0.30.0` + `vLLM-Ascend` V2 ModelRunner + Canonical-Forward / Native-BF16-Backward GRPO LoRA Trainer (layers `35..39`, `r=4`, `alpha=16`, `616,960` params, FP32 AdamW)
+- **Training**: `8x Huawei Ascend 950DT` (`950DT_9582`, `96 GiB HBM/NPU`), standalone pure PyTorch (`torch 2.10.0` + `torch_npu 2.10.0.post7`, **zero `vLLM` / `vLLM-Ascend` runtime on the training side**) running full-40-layer Canonical-Forward / Single-NPU-Reverse-Backward GRPO LoRA (`layers 0..39`, `r=4`, `alpha=16`, `160` pairs = `4,935,680` FP32 params, per-device FP32 AdamW)
 - **Quantization Path**: Scheme-1 Native Quantized (FP4 routed experts + FP8 dense + UE8M0 scales + POSIX `mmap` Engram)
 
 ## Verified Gates (`manifest.json`)
 
-| Gate | Scope | Verified Tokens | Verify Mismatches | Train-Forward vs. Rollout Mismatches | `train_pre_update_ratio_max_abs_err` | `ppo_kl` (Schulman) |
+| Gate | Scope | Verified Tokens | Train-Forward vs. Rollout Mismatches | Active LoRA Layers (Non-Zero Grad) | `ratio_max_err` | `ppo_kl` (Schulman) |
 |---|---|---:|---:|---:|---:|---:|
 | Gate 1 | 20/20 Scheme-1 ops | — | **0** | — | — | — |
 | Gate 2 | 40/40 layers + full-vocab logits/logprobs | 8 | **0** | — | — | — |
-| Gate 3 | 2-step GRPO (`B=4, max=16`) | 128 | **0** | — | — | **0.0** |
-| **Gate 4 Step 0** | GRPO (`B=32, max_new_tokens=2048`, obs `44..171`) | **3,325** | **0** | **0** | **0.0** | **0.0** |
-| **Gate 4 Step 1** | GRPO post-LoRA sync (`B=32, max=2048`, obs `77..261`) | **5,090** | **0** | **0** | **0.0** | **0.0** |
+| **Gate 3 Step 0** | Pure-PyTorch 40L GRPO (`B=16, max=2048`, obs `44..166`) | **1,540** | **0** | **40 / 40** | **0.0** | **0.0** |
+| **Gate 3 Step 1** | Post live 40L LoRA sync (`B=16, max=2048`, obs `60..166`) | **1,926** | **0** | **40 / 40** | **0.0** | **0.0** |
 
-Total Gate 4 verified tokens: **8,415** (`0 / 8,415` mismatches across H20 rollout == 950DT verifier == 950DT differentiable training forward; exact `ratio == 1.0` and `clip_frac == 0.0` before both optimizer steps; live LoRA weight transitions `943da167... -> b237210a... -> b0d60555...`).
+Total verified RL tokens: **3,466** (`0 / 3,466` bitwise mismatches between H20 `vLLM 0.31.0` rollout and Ascend 950DT pure-PyTorch 40-layer training forward; exact `ratio == 1.0`, `clip_frac == 0.0`, `ppo_kl == 0.0`; non-zero gradients and updates across all `40 / 40` layers in both steps; live 160-pair LoRA weight transitions `943da167665e189b -> 694b2b3d80f0e3fe -> f0dea2dffbec6415`).
